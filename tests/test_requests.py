@@ -7,6 +7,7 @@ import json
 import os
 import pickle
 import re
+import threading
 import warnings
 
 import pytest
@@ -50,6 +51,7 @@ from requests.structures import CaseInsensitiveDict
 
 from . import SNIMissingWarning
 from .compat import StringIO
+from .testserver.server import TLSServer, consume_socket_content
 from .utils import override_environ
 
 # Requests to this URL should always fail with a connection timeout (nothing
@@ -2789,6 +2791,257 @@ class TestPreparingURLs:
         r = requests.Request("GET", url=input, params=params)
         p = r.prepare()
         assert p.url == expected
+
+    def test_different_connection_pool_for_tls_settings_verify_True(self):
+        def response_handler(sock):
+            consume_socket_content(sock, timeout=0.5)
+            sock.send(
+                b"HTTP/1.1 200 OK\r\n"
+                b"Content-Length: 18\r\n\r\n"
+                b'\xff\xfe{\x00"\x00K0"\x00=\x00"\x00\xab0"\x00\r\n'
+            )
+
+        s = requests.Session()
+        close_server = threading.Event()
+        server = TLSServer(
+            handler=response_handler,
+            wait_to_close_event=close_server,
+            requests_to_handle=3,
+            cert_chain="tests/certs/expired/server/server.pem",
+            keyfile="tests/certs/expired/server/server.key",
+        )
+
+        with server as (host, port):
+            url = f"https://{host}:{port}"
+            r1 = s.get(url, verify=False)
+            assert r1.status_code == 200
+
+            # Cannot verify self-signed certificate
+            with pytest.raises(requests.exceptions.SSLError):
+                s.get(url)
+
+            close_server.set()
+        assert 2 == len(s.adapters["https://"].poolmanager.pools)
+
+    def test_different_connection_pool_for_tls_settings_verify_bundle_expired_cert(
+        self,
+    ):
+        def response_handler(sock):
+            consume_socket_content(sock, timeout=0.5)
+            sock.send(
+                b"HTTP/1.1 200 OK\r\n"
+                b"Content-Length: 18\r\n\r\n"
+                b'\xff\xfe{\x00"\x00K0"\x00=\x00"\x00\xab0"\x00\r\n'
+            )
+
+        s = requests.Session()
+        close_server = threading.Event()
+        server = TLSServer(
+            handler=response_handler,
+            wait_to_close_event=close_server,
+            requests_to_handle=3,
+            cert_chain="tests/certs/expired/server/server.pem",
+            keyfile="tests/certs/expired/server/server.key",
+        )
+
+        with server as (host, port):
+            url = f"https://{host}:{port}"
+            r1 = s.get(url, verify=False)
+            assert r1.status_code == 200
+
+            # Has right trust bundle, but certificate expired
+            with pytest.raises(requests.exceptions.SSLError):
+                s.get(url, verify="tests/certs/expired/ca/ca.crt")
+
+            close_server.set()
+        assert 2 == len(s.adapters["https://"].poolmanager.pools)
+
+    def test_different_connection_pool_for_tls_settings_verify_bundle_unexpired_cert(
+        self,
+    ):
+        def response_handler(sock):
+            consume_socket_content(sock, timeout=0.5)
+            sock.send(
+                b"HTTP/1.1 200 OK\r\n"
+                b"Content-Length: 18\r\n\r\n"
+                b'\xff\xfe{\x00"\x00K0"\x00=\x00"\x00\xab0"\x00\r\n'
+            )
+
+        s = requests.Session()
+        close_server = threading.Event()
+        server = TLSServer(
+            handler=response_handler,
+            wait_to_close_event=close_server,
+            requests_to_handle=3,
+            cert_chain="tests/certs/valid/server/server.pem",
+            keyfile="tests/certs/valid/server/server.key",
+        )
+
+        with server as (host, port):
+            url = f"https://{host}:{port}"
+            r1 = s.get(url, verify=False)
+            assert r1.status_code == 200
+
+            r2 = s.get(url, verify="tests/certs/valid/ca/ca.crt")
+            assert r2.status_code == 200
+
+            close_server.set()
+        assert 2 == len(s.adapters["https://"].poolmanager.pools)
+
+    def test_different_connection_pool_for_mtls_settings(self):
+        client_cert = None
+
+        def response_handler(sock):
+            nonlocal client_cert
+            client_cert = sock.getpeercert()
+            consume_socket_content(sock, timeout=0.5)
+            sock.send(
+                b"HTTP/1.1 200 OK\r\n"
+                b"Content-Length: 18\r\n\r\n"
+                b'\xff\xfe{\x00"\x00K0"\x00=\x00"\x00\xab0"\x00\r\n'
+            )
+
+        s = requests.Session()
+        close_server = threading.Event()
+        server = TLSServer(
+            handler=response_handler,
+            wait_to_close_event=close_server,
+            requests_to_handle=2,
+            cert_chain="tests/certs/expired/server/server.pem",
+            keyfile="tests/certs/expired/server/server.key",
+            mutual_tls=True,
+            cacert="tests/certs/expired/ca/ca.crt",
+        )
+
+        cert = (
+            "tests/certs/mtls/client/client.pem",
+            "tests/certs/mtls/client/client.key",
+        )
+        with server as (host, port):
+            url = f"https://{host}:{port}"
+            r1 = s.get(url, verify=False, cert=cert)
+            assert r1.status_code == 200
+            with pytest.raises(requests.exceptions.SSLError):
+                s.get(url, cert=cert)
+            close_server.set()
+
+        assert client_cert is not None
+
+    def test_different_connection_pool_for_tls_settings_falsy_verify(self):
+        # verify=None disables certificate verification just like
+        # verify=False, so its connections must not be reused for a later
+        # request that asks for verification.
+        def response_handler(sock):
+            consume_socket_content(sock, timeout=0.5)
+            sock.send(
+                b"HTTP/1.1 200 OK\r\n"
+                b"Content-Length: 18\r\n\r\n"
+                b'\xff\xfe{\x00"\x00K0"\x00=\x00"\x00\xab0"\x00\r\n'
+            )
+
+        s = requests.Session()
+        s.trust_env = False
+        s.verify = None
+        close_server = threading.Event()
+        server = TLSServer(
+            handler=response_handler,
+            wait_to_close_event=close_server,
+            requests_to_handle=3,
+            cert_chain="tests/certs/expired/server/server.pem",
+            keyfile="tests/certs/expired/server/server.key",
+        )
+
+        with server as (host, port):
+            url = f"https://{host}:{port}"
+            r1 = s.get(url)
+            assert r1.status_code == 200
+
+            # Cannot verify self-signed certificate
+            with pytest.raises(requests.exceptions.SSLError):
+                s.get(url, verify=True)
+
+            close_server.set()
+        assert 2 == len(s.adapters["https://"].poolmanager.pools)
+
+    @pytest.mark.parametrize(
+        "proxies",
+        (
+            None,
+            {"https": "http://proxy.example.com:3128"},
+        ),
+    )
+    def test_get_connection_with_tls_context_separates_pools(self, proxies):
+        adapter = HTTPAdapter()
+        request = requests.Request("GET", "https://example.com/path").prepare()
+
+        def pool_for(verify, cert=None):
+            return adapter.get_connection_with_tls_context(
+                request, verify, proxies=proxies, cert=cert
+            )
+
+        unverified = pool_for(False)
+        verified = pool_for(True)
+        assert unverified is not verified
+        assert unverified.cert_reqs == "CERT_NONE"
+        assert verified.cert_reqs == "CERT_REQUIRED"
+        # Same TLS settings share a pool; any falsy verify is unverified.
+        assert pool_for(False) is unverified
+        assert pool_for(None) is unverified
+        assert pool_for(True) is verified
+
+        bundle = pool_for("tests/certs/expired/ca/ca.crt")
+        assert bundle is not verified
+        assert bundle is not unverified
+        assert bundle.ca_certs == "tests/certs/expired/ca/ca.crt"
+
+        ca_dir = pool_for("tests/certs/expired/ca")
+        assert ca_dir not in (verified, unverified, bundle)
+        assert ca_dir.ca_cert_dir == "tests/certs/expired/ca"
+
+        client_cert = (
+            "tests/certs/mtls/client/client.pem",
+            "tests/certs/mtls/client/client.key",
+        )
+        with_cert = pool_for(True, cert=client_cert)
+        assert with_cert is not verified
+        assert with_cert.cert_file == client_cert[0]
+        assert with_cert.key_file == client_cert[1]
+        assert pool_for(True, cert=list(client_cert)) is with_cert
+        assert pool_for(False, cert=client_cert) is not with_cert
+
+        combined_cert = pool_for(True, cert=client_cert[0])
+        assert combined_cert not in (verified, with_cert)
+        assert combined_cert.cert_file == client_cert[0]
+
+    def test_build_connection_pool_key_attributes(self):
+        adapter = HTTPAdapter()
+        request = requests.Request("GET", "https://Example.com:8443/").prepare()
+
+        host_params, pool_kwargs = adapter.build_connection_pool_key_attributes(
+            request, False
+        )
+        assert host_params == {"scheme": "https", "host": "example.com", "port": 8443}
+        assert pool_kwargs == {"cert_reqs": "CERT_NONE"}
+
+        _, pool_kwargs = adapter.build_connection_pool_key_attributes(request, True)
+        assert pool_kwargs == {"cert_reqs": "CERT_REQUIRED"}
+
+        _, pool_kwargs = adapter.build_connection_pool_key_attributes(
+            request, "tests/certs/expired/ca/ca.crt", ("client.pem", "client.key")
+        )
+        assert pool_kwargs == {
+            "cert_reqs": "CERT_REQUIRED",
+            "ca_certs": "tests/certs/expired/ca/ca.crt",
+            "cert_file": "client.pem",
+            "key_file": "client.key",
+        }
+
+    def test_get_connection_with_tls_context_invalid_url(self):
+        adapter = HTTPAdapter()
+        request = requests.Request("GET", "https://example.com/").prepare()
+        request.url = "https://example.com:notaport/"
+        with pytest.raises(InvalidURL):
+            adapter.get_connection_with_tls_context(request, True)
 
     def test_post_json_nan(self, httpbin):
         data = {"foo": float("nan")}
